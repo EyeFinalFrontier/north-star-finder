@@ -1,0 +1,262 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=600, height=600, initial-scale=1, user-scalable=no">
+<title>Polaris Finder</title>
+<style>
+  :root{
+    --ink:#eaf6ff;
+    --dim:#5f7d8c;
+    --accent:#7fd8ff;
+    --lock:#9dffb0;
+    --warn:#ff9a6b;
+  }
+  html,body{
+    margin:0; padding:0;
+    width:600px; height:600px;
+    background:#000; /* true black = transparent on the optical combiner */
+    color:var(--ink);
+    font-family: ui-monospace, "SF Mono", "Roboto Mono", Menlo, Consolas, monospace;
+    overflow:hidden;
+    -webkit-user-select:none; user-select:none;
+  }
+  #app{
+    width:600px; height:600px;
+    display:flex; flex-direction:column; align-items:center; justify-content:space-between;
+    box-sizing:border-box;
+    padding:26px 20px 22px;
+  }
+  .eyebrow{
+    font-size:13px; letter-spacing:.18em; color:var(--dim); text-transform:uppercase;
+  }
+  .eyebrow b{ color:var(--accent); font-weight:600; }
+
+  #reticleWrap{ position:relative; width:280px; height:280px; }
+  svg{ width:280px; height:280px; display:block; }
+  .ring{ fill:none; stroke:#1c3b46; stroke-width:1; }
+  .tick{ stroke:#274753; stroke-width:1; }
+  .cross{ stroke:#274753; stroke-width:1; }
+  #target{
+    transition: transform 120ms linear, opacity 120ms linear;
+  }
+  #target circle.core{ transition: fill 200ms, r 200ms, stroke 200ms; }
+  #target circle.halo{ transition: opacity 200ms, r 200ms; }
+
+  #readout{
+    width:100%; text-align:center; line-height:1.55;
+  }
+  #readout .primary{ font-size:15px; letter-spacing:.03em; }
+  #readout .primary b{ color:var(--accent); font-weight:600; }
+  #readout .locked b{ color:var(--lock); }
+  #readout .secondary{ font-size:12px; color:var(--dim); margin-top:4px; }
+  #readout .coords{ font-size:11px; color:var(--dim); margin-top:10px; letter-spacing:.04em; }
+
+  #mode{
+    font-size:11px; color:var(--dim); letter-spacing:.12em; text-transform:uppercase;
+  }
+  #mode b{ color:var(--warn); }
+  #mode.sensors b{ color:var(--lock); }
+
+  button{
+    font-family:inherit; font-size:11px; letter-spacing:.1em; text-transform:uppercase;
+    background:none; color:var(--dim); border:1px solid #274753; border-radius:20px;
+    padding:6px 14px; margin-top:8px;
+  }
+  button:active{ color:var(--accent); border-color:var(--accent); }
+</style>
+</head>
+<body>
+<div id="app">
+
+  <div class="eyebrow">✦ <b>Polaris</b> Finder</div>
+
+  <div id="reticleWrap">
+    <svg viewBox="0 0 280 280">
+      <circle class="ring" cx="140" cy="140" r="110"/>
+      <circle class="ring" cx="140" cy="140" r="60"/>
+      <line class="cross" x1="140" y1="20"  x2="140" y2="40"/>
+      <line class="cross" x1="140" y1="240" x2="140" y2="260"/>
+      <line class="cross" x1="20"  y1="140" x2="40"  y2="140"/>
+      <line class="cross" x1="240" y1="140" x2="260" y2="140"/>
+      <!-- target marker: position = angular error (az, alt) mapped to plane, clamped to ring -->
+      <g id="target" transform="translate(140,140)">
+        <circle class="halo" r="22" fill="none" stroke="var(--lock)" stroke-width="1" opacity="0"/>
+        <circle class="core" r="5" fill="var(--accent)" stroke="none"/>
+      </g>
+    </svg>
+  </div>
+
+  <div id="readout">
+    <div class="primary" id="primaryLine">acquiring sensors…</div>
+    <div class="secondary" id="secondaryLine">&nbsp;</div>
+    <div class="coords" id="coordsLine">&nbsp;</div>
+  </div>
+
+  <div>
+    <div id="mode">mode: <b id="modeText">detecting</b></div>
+    <button id="locBtn">use my location</button>
+  </div>
+
+</div>
+
+<script>
+/* ---------- Astronomy: real Polaris alt/az from lat/lon/time ---------- */
+// Polaris catalog position, epoch-of-date precession applied roughly for 2026.
+// (For a quick display app, J2000 + linear precession term is plenty accurate —
+// error is well under the ~1-2° pointing precision a human can aim by anyway.)
+function polarisRaDecDeg(date){
+  const jd = date.getTime()/86400000 + 2440587.5;
+  const yearsSinceJ2000 = (jd - 2451545.0) / 365.25;
+  // approximate precession drift for Polaris near the pole
+  const ra  = 37.9546 + 0.230 * yearsSinceJ2000;   // deg
+  const dec = 89.2641 + 0.0083 * yearsSinceJ2000;  // deg
+  return {ra, dec};
+}
+
+function gmstDeg(date){
+  const jd = date.getTime()/86400000 + 2440587.5;
+  const T = (jd - 2451545.0) / 36525;
+  let g = 280.46061837 + 360.98564736629*(jd-2451545.0) + 0.000387933*T*T - (T*T*T)/38710000;
+  return ((g % 360) + 360) % 360;
+}
+
+function polarisAltAz(lat, lon, date){
+  const {ra, dec} = polarisRaDecDeg(date);
+  const lst = ((gmstDeg(date) + lon) % 360 + 360) % 360; // local sidereal time, deg
+  let H = ((lst - ra) % 360 + 360) % 360;
+  if (H > 180) H -= 360;
+
+  const rad = Math.PI/180;
+  const latR = lat*rad, decR = dec*rad, hR = H*rad;
+
+  const sinAlt = Math.sin(decR)*Math.sin(latR) + Math.cos(decR)*Math.cos(latR)*Math.cos(hR);
+  const alt = Math.asin(Math.min(1,Math.max(-1,sinAlt)));
+
+  const cosA = (Math.sin(decR) - Math.sin(alt)*Math.sin(latR)) / (Math.cos(alt)*Math.cos(latR));
+  let A = Math.acos(Math.min(1,Math.max(-1,cosA))) / rad;
+  if (Math.sin(hR) > 0) A = 360 - A;
+
+  return { az: A, alt: alt/rad };
+}
+
+/* ---------- App state ---------- */
+let lat = 36.9741, lon = -122.0308; // Santa Cruz default, overwritten by geolocation
+let heading = 0;   // compass heading, degrees, 0 = true north
+let pitch = 0;     // device tilt up/down, degrees, 0 = level
+let sensorsActive = false;
+
+const targetEl   = document.getElementById('target');
+const haloEl      = document.querySelector('#target .halo');
+const coreEl      = document.querySelector('#target .core');
+const primaryLine = document.getElementById('primaryLine');
+const secondaryLine = document.getElementById('secondaryLine');
+const coordsLine  = document.getElementById('coordsLine');
+const modeText    = document.getElementById('modeText');
+const modeRow     = document.getElementById('mode');
+
+function angDiff(a,b){ let d=(a-b+540)%360-180; return d; }
+
+function render(){
+  const now = new Date();
+  const {az: targetAz, alt: targetAlt} = polarisAltAz(lat, lon, now);
+
+  const dAz  = angDiff(targetAz, heading);   // + means target is clockwise (turn right)
+  const dAlt = targetAlt - pitch;            // + means target is above current tilt
+
+  const RING_R = 110, PX_PER_DEG = RING_R / 35; // ~35° visible field mapped to ring radius
+  let x = dAz * PX_PER_DEG;
+  let y = -dAlt * PX_PER_DEG;
+  const dist = Math.hypot(x,y);
+  if (dist > RING_R){ const s = RING_R/dist; x*=s; y*=s; }
+
+  targetEl.setAttribute('transform', `translate(${140+x},${140+y})`);
+
+  const locked = Math.abs(dAz) < 2 && Math.abs(dAlt) < 2;
+  haloEl.setAttribute('opacity', locked ? '0.9' : '0');
+  haloEl.setAttribute('r', locked ? '16' : '22');
+  coreEl.setAttribute('fill', locked ? 'var(--lock)' : 'var(--accent)');
+  coreEl.setAttribute('r', locked ? '6' : '5');
+
+  if (locked){
+    primaryLine.innerHTML = `<b>Polaris — locked</b>`;
+    primaryLine.parentElement.classList.add('locked');
+  } else {
+    const turn = dAz >= 0 ? 'right' : 'left';
+    const tilt = dAlt >= 0 ? 'up' : 'down';
+    primaryLine.innerHTML = `turn <b>${Math.abs(dAz).toFixed(0)}°</b> ${turn} · tilt <b>${Math.abs(dAlt).toFixed(0)}°</b> ${tilt}`;
+    primaryLine.parentElement.classList.remove('locked');
+  }
+  secondaryLine.textContent = `target az ${targetAz.toFixed(1)}° · alt ${targetAlt.toFixed(1)}°`;
+  coordsLine.textContent = `lat ${lat.toFixed(3)} · lon ${lon.toFixed(3)} · heading ${heading.toFixed(0)}°`;
+}
+setInterval(render, 100);
+render();
+
+/* ---------- Geolocation ---------- */
+function locate(){
+  if (!navigator.geolocation) return;
+  navigator.geolocation.getCurrentPosition(
+    pos => { lat = pos.coords.latitude; lon = pos.coords.longitude; render(); },
+    ()  => { /* keep default */ },
+    { enableHighAccuracy:false, timeout:5000 }
+  );
+}
+document.getElementById('locBtn').addEventListener('click', locate);
+locate();
+
+/* ---------- Orientation sensors (device compass + tilt) ---------- */
+// NOTE: uses magnetic heading, not corrected for magnetic declination.
+// Fine for a demo; a shipping version should apply local declination
+// (or use WebXR pose data once available on-device) for true-north accuracy.
+function handleOrientation(e){
+  sensorsActive = true;
+  modeRow.classList.add('sensors');
+  modeText.textContent = 'sensors';
+
+  if (typeof e.webkitCompassHeading === 'number'){
+    heading = e.webkitCompassHeading; // iOS: already true-north-relative magnetic heading
+  } else if (e.alpha != null){
+    heading = (360 - e.alpha) % 360; // Android absolute alpha -> compass-style heading
+  }
+  if (e.beta != null){
+    pitch = Math.max(-90, Math.min(90, e.beta - 90)); // beta=90 ~ glasses level, looking at horizon
+  }
+}
+
+function enableSensors(){
+  if (typeof DeviceOrientationEvent !== 'undefined' &&
+      typeof DeviceOrientationEvent.requestPermission === 'function'){
+    DeviceOrientationEvent.requestPermission().then(state => {
+      if (state === 'granted'){
+        window.addEventListener('deviceorientation', handleOrientation, true);
+      }
+    }).catch(()=>{});
+  } else {
+    window.addEventListener('deviceorientationabsolute', handleOrientation, true);
+    window.addEventListener('deviceorientation', handleOrientation, true);
+  }
+}
+enableSensors();
+// iOS requires a user gesture to grant motion permission — retry on first tap.
+document.body.addEventListener('click', enableSensors, { once:true });
+
+/* ---------- Manual fallback: arrow keys + Enter (desktop / no sensors) ---------- */
+setTimeout(() => {
+  if (!sensorsActive){
+    modeText.textContent = 'manual (arrow keys)';
+  }
+}, 1500);
+
+window.addEventListener('keydown', e => {
+  const step = 2;
+  if (sensorsActive) return; // sensors take priority when present
+  if (e.key === 'ArrowLeft')  heading = (heading - step + 360) % 360;
+  if (e.key === 'ArrowRight') heading = (heading + step) % 360;
+  if (e.key === 'ArrowUp')    pitch = Math.min(90, pitch + step);
+  if (e.key === 'ArrowDown')  pitch = Math.max(-90, pitch - step);
+  render();
+});
+</script>
+</body>
+</html>
